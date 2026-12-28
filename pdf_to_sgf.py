@@ -374,7 +374,9 @@ def clean_text(s):
 
 
 def page_words(page):
-    return [(x0, y0, x1, y1, clean_text(w)) for x0, y0, x1, y1, w, *_ in page.get_text("words")]
+    # The footer holds only the page number, which the text layer garbles ("ee").
+    footer = page.rect.height - 30
+    return [(x0, y0, x1, y1, clean_text(w)) for x0, y0, x1, y1, w, *_ in page.get_text("words") if y0 < footer]
 
 
 def lines_in(words, x0, x1, y0, y1):
@@ -457,7 +459,7 @@ def analyse_page(args):
         return _analyse_page(*args)
     except Exception as e:  # keep going; report which page failed
         print(f"  page {args[1] + 1}: failed: {e!r}")
-        return args[1], []
+        return args[1], None
 
 
 def _analyse_page(pdf_path, page_num):
@@ -503,6 +505,9 @@ def _analyse_page(pdf_path, page_num):
                 for l in lines_in(words, x0, x1, 0, float("inf")):
                     if norm(l["text"]) == norm(text) and not (below and l["bbox"] == below[0]["bbox"]):
                         desc = desc or paragraph(words, x0, x1, l["bbox"][3])
+            if not desc and not below:  # the garbled caption line is still there
+                first = lines_in(words, cx0, cx1, by1 - 5, by1 + 35)[:1]
+                desc = paragraph(words, cx0, cx1, first[0]["bbox"][3]) if first else ""
 
         results.append({
             "page": page_num,
@@ -514,6 +519,17 @@ def _analyse_page(pdf_path, page_num):
             # the part of the 19x19 board the diagram shows
             "region": (board["col0"], board["row0"], len(board["xs"]), len(board["ys"])),
         })
+    # An explanation whose heading matches no diagram belongs to the one diagram
+    # left without text (the book captions Problem 81's Variation 2 "Wrong Answer").
+    bare = [d for d in results if not d["description"]]
+    captions = {norm(d["caption"]) for d in results}
+    loose = [(l["text"], paragraph(words, x0, x1, l["bbox"][3]))
+             for x0, x1 in ((0, width / 2), (width / 2, width))
+             for l in lines_in(words, x0, x1, 0, float("inf"))
+             if ANSWER_RE.match(l["text"]) and norm(l["text"]) not in captions]
+    loose = [t for t in loose if t[1]]
+    if len(bare) == 1 and len(loose) == 1:
+        bare[0]["description"] = f"[{ANSWER_RE.match(loose[0][0]).group(2)}] {loose[0][1]}"
     return page_num, results
 
 
@@ -743,18 +759,34 @@ def main():
         sys.exit(1)
     pdf_path = sys.argv[1]
     out_dir = sys.argv[2] if len(sys.argv) > 2 else "output_sgf"
-    doc = fitz.open(pdf_path)
-    first, last = 1, len(doc)
+    try:
+        page_count = len(fitz.open(pdf_path))
+    except Exception as e:
+        sys.exit(f"Cannot open {pdf_path}: {e}")
+    first, last = 1, page_count
     if len(sys.argv) > 3:
-        first, last = (int(v) for v in sys.argv[3].split("-"))
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", sys.argv[3])
+        if m:
+            first, last = int(m.group(1)), int(m.group(2) or m.group(1))
+        if not m or not 1 <= first <= last <= page_count:
+            sys.exit(f"Page range must be like 19 or 19-30, within 1-{page_count}")
+    try:
+        pytesseract.get_tesseract_version()
+    except pytesseract.TesseractNotFoundError:
+        sys.exit("Tesseract OCR was not found. Install it or set TESSERACT_CMD (see README).")
     pages = list(range(first - 1, last))
 
-    diagrams = []
+    diagrams, failed = [], []
     # Each worker holds a full-resolution page in memory; keep the pool small.
     with ProcessPoolExecutor(max_workers=max(1, min(6, (os.cpu_count() or 2) - 1))) as pool:
         for page_num, results in pool.map(analyse_page, [(pdf_path, p) for p in pages]):
+            if results is None:
+                failed.append(page_num + 1)
+                continue
             print(f"page {page_num + 1}: {len(results)} diagram(s)")
             diagrams.extend(results)
+    if failed:  # do not replace good files with incomplete ones
+        sys.exit(f"Nothing written: page(s) {', '.join(map(str, failed))} could not be read")
     write_sgfs(diagrams, out_dir)
 
 
