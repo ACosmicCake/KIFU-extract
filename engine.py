@@ -159,7 +159,7 @@ class Engine:
                         self.state, self.message = "ready", ""
                     threading.Thread(target=self._read, args=(process,), daemon=True).start()
                     self.ready.set()
-                elif self.state == "starting" and "uning" in line:
+                elif self.state == "starting" and re.search(r"autotuning|^Tuning \d", line):
                     self.message = "KataGo is tuning itself to your graphics card. This takes a few minutes, only the first time."
             process.wait()
             if self.ready.is_set():
@@ -217,7 +217,7 @@ class Engine:
     def query(self, position, visits, slot=None, **extra):
         """Ask KataGo about a position. Returns its reply, or None when a newer
         query in the same slot took over."""
-        key = json.dumps([position, visits, extra], sort_keys=True)
+        key, size = json.dumps([position, visits, extra], sort_keys=True), position["size"]
         with self.lock:
             if key in self.cache:
                 self.cache.move_to_end(key)
@@ -235,10 +235,10 @@ class Engine:
                 self.slots[slot] = name
             self.waiting[name] = entry
             self._send(dict({
-                "id": name, "rules": "japanese", "komi": 6.5, "boardXSize": 19, "boardYSize": 19,
-                "initialStones": [[c, board_point(point(p))] for c, ps in (("B", position["black"]), ("W", position["white"])) for p in ps],
+                "id": name, "rules": "japanese", "komi": 6.5, "boardXSize": size, "boardYSize": size,
+                "initialStones": [[c, board_point(point(p), size)] for c, ps in (("B", position["black"]), ("W", position["white"])) for p in ps],
                 "initialPlayer": position["player"],
-                "moves": [[c, board_point(point(p)) if p else "pass"] for c, p in position["moves"]],
+                "moves": [[c, board_point(point(p), size) if p else "pass"] for c, p in position["moves"]],
                 "maxVisits": visits, "includeOwnership": True,
             }, **extra))
         entry["event"].wait(240)
@@ -267,15 +267,24 @@ atexit.register(engine.stop)
 # ---------------------------------------------------------------------------
 
 def clean_position(raw):
+    size = raw.get("size", 19)
+    if not isinstance(size, int) or not 5 <= size <= 19:
+        raise UserError("That board size is not supported")
+
+    def on_board(p):
+        if max(point(p)) >= size:
+            raise UserError("A stone lies outside the board")
+        return sgf_point(point(p))
+
     def pts(name):
-        return sorted({sgf_point(point(p)) for p in raw.get(name, [])})
+        return sorted({on_board(p) for p in raw.get(name, [])})
     black, white = pts("black"), pts("white")
     if set(black) & set(white):
         raise UserError("A point has both a black and a white stone")
-    moves = [[c, sgf_point(point(p)) if p else ""] for c, p in raw.get("moves", [])]
+    moves = [[c, on_board(p) if p else ""] for c, p in raw.get("moves", [])]
     if raw.get("player") not in ("B", "W") or any(c not in ("B", "W") for c, _ in moves) or len(moves) > 400:
         raise UserError("That position is not valid")
-    return {"black": black, "white": white, "player": raw["player"], "moves": moves}
+    return {"size": size, "black": black, "white": white, "player": raw["player"], "moves": moves}
 
 
 def to_play(position):
@@ -289,7 +298,7 @@ def board_of(position, count=None):
     board.update({point(p): "W" for p in position["white"]})
     for c, p in position["moves"][:count]:
         if p:
-            play(board, c, point(p))
+            play(board, c, point(p), position["size"])
     return board
 
 
@@ -297,19 +306,19 @@ def sign(color):
     return 1 if color == "B" else -1
 
 
-def to_sgf(move):
+def to_sgf(move, size=19):
     if move.lower() == "pass":
         return ""
-    return sgf_point(("ABCDEFGHJKLMNOPQRST".index(move[0]), 19 - int(move[1:])))
+    return sgf_point(("ABCDEFGHJKLMNOPQRST".index(move[0]), size - int(move[1:])))
 
 
-def candidates(reply, player):
+def candidates(reply, player, size):
     infos = sorted(reply["moveInfos"], key=lambda m: m["order"])
     if not infos:
         return []
     best = infos[0]["scoreLead"]
-    return [{"point": to_sgf(m["move"]), "visits": m["visits"], "score": m["scoreLead"], "winrate": m["winrate"],
-             "loss": max(0.0, sign(player) * (best - m["scoreLead"])), "line": [to_sgf(p) for p in m["pv"]],
+    return [{"point": to_sgf(m["move"], size), "visits": m["visits"], "score": m["scoreLead"], "winrate": m["winrate"],
+             "loss": max(0.0, sign(player) * (best - m["scoreLead"])), "line": [to_sgf(p, size) for p in m["pv"]],
              "ownership": m.get("ownership")} for m in infos]
 
 
@@ -317,12 +326,18 @@ def visits_now(share=1.0):
     return max(20, int(VISITS[find_files()["speed"]] * share))
 
 
-def analyse(position, slot=None, share=1.0):
+def free_points(position, near):
+    """The empty points among `near`, for keeping to a part of the board."""
+    return sorted({point(p) for p in near if max(point(p)) < position["size"]} - set(board_of(position)))
+
+
+def analyse(position, slot=None, share=1.0, near=()):
     """Score, ownership and the moves KataGo considers."""
-    reply = engine.query(position, visits_now(share), slot)
+    limit = only(to_play(position), free_points(position, near), position["size"])
+    reply = engine.query(position, visits_now(share), slot, **limit)
     if reply is None:
         return None
-    moves = candidates(reply, to_play(position))
+    moves = candidates(reply, to_play(position), position["size"])
     for m in moves:
         del m["ownership"]
     # Moves barely looked at have meaningless scores.
@@ -332,18 +347,20 @@ def analyse(position, slot=None, share=1.0):
             "moves": [m for i, m in enumerate(moves) if i == 0 or m["visits"] >= floor][:10]}
 
 
-def judge(position, move):
-    """How many points `move` loses against KataGo's best."""
+def judge(position, move, near=()):
+    """How many points `move` loses against KataGo's best (in the `near` part
+    of the board, if given: a diagram of a corner says nothing of the rest)."""
     player = to_play(position)
-    reply = engine.query(position, visits_now())
-    moves = candidates(reply, player) if reply else []
+    points = free_points(position, near)
+    reply = engine.query(position, visits_now(), **only(player, points + [point(move)] if points else [], position["size"]))
+    moves = candidates(reply, player, position["size"]) if reply else []
     if not moves:
         return None
     best = moves[0]
     seen = next((m for m in moves if m["point"] == move), None)
     if seen is None or seen["visits"] < 0.1 * best["visits"]:
-        reply = engine.query(position, visits_now(0.5), **only(player, [point(move)]))
-        seen = candidates(reply, player)[0]
+        reply = engine.query(position, visits_now(0.5), **only(player, [point(move)], position["size"]))
+        seen = candidates(reply, player, position["size"])[0]
     loss = max(0.0, sign(player) * (best["score"] - seen["score"]))
     grade = next(name for limit, name in ((0.5, "excellent"), (1.5, "good"), (3, "slack"), (6, "mistake"), (999, "blunder")) if loss <= limit)
     return {"point": move, "loss": loss, "grade": grade, "best": best["point"], "score": seen["score"], "winrate": seen["winrate"]}
@@ -353,29 +370,29 @@ def judge(position, move):
 # Moves in a style
 # ---------------------------------------------------------------------------
 
-def edge_distance(p):  # 0 on the first line
-    return min(p[0], 18 - p[0]), min(p[1], 18 - p[1])
+def edge_distance(p, size):  # 0 on the first line
+    return min(p[0], size - 1 - p[0]), min(p[1], size - 1 - p[1])
 
 
-def style_weight(style, p):
-    dx, dy = edge_distance(p)
+def style_weight(style, p, size):
+    dx, dy = edge_distance(p, size)
     if style == "influence":
         return 0.1 ** (max(0, 2.5 - dx) + max(0, 2.5 - dy))
     return 0.5 ** max(0, min(dx, dy) - 2.5)
 
 
-def only(player, points):
+def only(player, points, size):
     """Query option that limits the next move to some points."""
-    return {"allowMoves": [{"player": player, "moves": [board_point(p) for p in points], "untilDepth": 1}]} if points else {}
+    return {"allowMoves": [{"player": player, "moves": [board_point(p, size) for p in points], "untilDepth": 1}]} if points else {}
 
 
 def pick_simple(position, player, near):
     """KaTrain's "simple ownership": after the move, as much as possible of the
     board should be settled."""
-    reply = engine.query(position, visits_now(), includeMovesOwnership=True, **only(player, near))
-    options = [m for m in candidates(reply, player) if m["ownership"] and m["loss"] <= 1.75 and m["visits"] >= 3]
+    reply = engine.query(position, visits_now(), includeMovesOwnership=True, **only(player, near, position["size"]))
+    options = [m for m in candidates(reply, player, position["size"]) if m["ownership"] and m["loss"] <= 1.75 and m["visits"] >= 3]
     if not options:
-        return candidates(reply, player)[0]["point"]
+        return candidates(reply, player, position["size"])[0]["point"]
     board = board_of(position)
     last = [point(p) for _, p in position["moves"][-2:] if p]
 
@@ -385,7 +402,7 @@ def pick_simple(position, player, near):
         if not m["point"]:
             return m["loss"] - mine - 0.5 * theirs
         p = point(m["point"])
-        attach = any(board.get(q, player) != player for q in neighbours(p))
+        attach = any(board.get(q, player) != player for q in neighbours(p, position["size"]))
         away = bool(last) and all(abs(p[0] - q[0]) + abs(p[1] - q[1]) > 7 for q in last)
         return m["loss"] + attach + 0.5 * away - mine - 0.5 * theirs
 
@@ -395,16 +412,17 @@ def pick_simple(position, player, near):
 def pick_by_line(position, player, style, near):
     """Territory / influence: natural moves on the preferred lines that do not
     cost more than three points."""
-    base = engine.query(position, visits_now(), includePolicy=True, **only(player, near))
-    best = candidates(base, player)[0]
-    points = [(i % 19, i // 19) for i in range(361)]
-    likely = {p: v * style_weight(style, p) for p, v in zip(points, base["policy"]) if v > 0 and (not near or p in near)}
+    base = engine.query(position, visits_now(), includePolicy=True, **only(player, near, position["size"]))
+    best = candidates(base, player, position["size"])[0]
+    size = position["size"]
+    points = [(i % size, i // size) for i in range(size * size)]
+    likely = {p: v * style_weight(style, p, size) for p, v in zip(points, base["policy"]) if v > 0 and (not near or p in near)}
     shortlist = [p for p in sorted(likely, key=likely.get, reverse=True)[:8] if likely[p] > 0.01 * max(likely.values())]
     if not shortlist or not best["point"]:
         return best["point"]
-    reply = engine.query(position, visits_now(), **only(player, shortlist))
+    reply = engine.query(position, visits_now(), **only(player, shortlist, position["size"]))
     found = []
-    for m in candidates(reply, player):
+    for m in candidates(reply, player, position["size"]):
         loss = sign(player) * (best["score"] - m["score"])
         if m["point"] and m["visits"] >= 3 and loss <= 3:
             found.append((math.log(likely[point(m["point"])]) - 0.7 * max(0, loss), m["point"]))
@@ -413,10 +431,10 @@ def pick_by_line(position, player, style, near):
 
 def pick_human(position, player, profile, near):
     reply = engine.query(position, visits_now(0.3), includePolicy=True, overrideSettings={"humanSLProfile": profile})
-    policy = reply["humanPolicy"]
-    allowed = [p[1] * 19 + p[0] for p in near if policy[p[1] * 19 + p[0]] > 0] or range(len(policy))
+    policy, size = reply["humanPolicy"], position["size"]
+    allowed = [p[1] * size + p[0] for p in near if policy[p[1] * size + p[0]] > 0] or range(len(policy))
     i = max(allowed, key=policy.__getitem__)
-    return "" if i == 361 else sgf_point((i % 19, i // 19))
+    return "" if i == size * size else sgf_point((i % size, i // size))
 
 
 def style_move(position, style, styled, near=()):
@@ -425,15 +443,14 @@ def style_move(position, style, styled, near=()):
     their equals. `near` keeps both sides to a part of the board."""
     if style not in STYLES:
         raise UserError("Unknown style")
-    player, board = to_play(position), board_of(position)
-    near = sorted({point(p) for p in near} - set(board))
+    player, near = to_play(position), free_points(position, near)
     if style.startswith(HUMAN):
         if not find_files()["human"]:
             raise UserError("This style needs KataGo's human-style network")
         move = pick_human(position, player, style, near)
     elif style == "best" or player != styled:
-        reply = engine.query(position, visits_now(), **only(player, near))
-        move = candidates(reply, player)[0]["point"]
+        reply = engine.query(position, visits_now(), **only(player, near, position["size"]))
+        move = candidates(reply, player, position["size"])[0]["point"]
     elif style == "simple":
         move = pick_simple(position, player, near)
     else:
@@ -448,9 +465,10 @@ def style_move(position, style, styled, near=()):
 NAMES = {"B": "Black", "W": "White"}
 
 
-def region_name(p):
-    column = "left" if p[0] < 6 else "right" if p[0] > 12 else ""
-    row = "upper" if p[1] < 6 else "lower" if p[1] > 12 else ""
+def region_name(p, size=19):
+    third = size / 3
+    column = "left" if p[0] + 0.5 < third else "right" if p[0] + 0.5 > 2 * third else ""
+    row = "upper" if p[1] + 0.5 < third else "lower" if p[1] + 0.5 > 2 * third else ""
     if column and row:
         return f"{row} {column}"
     if column:
@@ -458,32 +476,32 @@ def region_name(p):
     return {"upper": "top", "lower": "bottom", "": "centre"}[row]
 
 
-def describe_move(board, color, p, last):
+def describe_move(board, color, p, last, size=19):
     """In a few words, what a move does. `board` is the position before it."""
     enemy = "W" if color == "B" else "B"
     after = dict(board)
-    play(after, color, p)
+    play(after, color, p, size)
     taken = sum(c == enemy for c in board.values()) - sum(c == enemy for c in after.values())
     if taken:
         return f"captures {taken} stone{'s' * (taken > 1)}"
-    near = list(neighbours(p))
+    near = list(neighbours(p, size))
     enemies = [q for q in near if board.get(q) == enemy]
     friends = [q for q in near if board.get(q) == color]
-    if any(len(group_and_liberties(after, q)[1]) == 1 for q in enemies):
+    if any(len(group_and_liberties(after, q, size)[1]) == 1 for q in enemies):
         return "atari"
-    if len({frozenset(group_and_liberties(board, q)[0]) for q in friends}) > 1:
+    if len({frozenset(group_and_liberties(board, q, size)[0]) for q in friends}) > 1:
         return "connects"
     diagonal = [(p[0] + a, p[1] + b) for a in (-1, 1) for b in (-1, 1)]
     if enemies and not friends:
-        if any(board.get(d) == color and any(q in enemies for q in neighbours(d)) for d in diagonal):
+        if any(board.get(d) == color and any(q in enemies for q in neighbours(d, size)) for d in diagonal):
             return "hane"
         return "attaches"
     if friends:
         return "extends"
-    side = board_side(p)
+    side = board_side(p, size)
     for a, b in ((2, 0), (-2, 0), (0, 2), (0, -2)):  # an enemy stone one space nearer the edge
         q, between = (p[0] + a, p[1] + b), (p[0] + a // 2, p[1] + b // 2)
-        if board.get(q) == enemy and between not in board and sum(edge_distance(q)) < sum(edge_distance(p)) and min(edge_distance(p)) >= 3:
+        if board.get(q) == enemy and between not in board and sum(edge_distance(q, size)) < sum(edge_distance(p, size)) and min(edge_distance(p, size)) >= 3:
             return "caps"
     if any(board.get(d) == color for d in diagonal):
         return "diagonal move"
@@ -498,8 +516,8 @@ def describe_move(board, color, p, last):
     return f"takes a big point, {side}"
 
 
-def board_side(p):
-    name = region_name(p)
+def board_side(p, size=19):
+    name = region_name(p, size)
     return f"in the {name}" if name not in ("left side", "right side", "top", "bottom") else (
         f"on the {name}" if "side" in name else f"at the {name}")
 
@@ -528,18 +546,18 @@ def explain(start, line, style, styled):
     before, after = engine.query(start, visits_now()), engine.query(clean_position(end), visits_now())
     if before is None or after is None:
         return None
-    board = board_of(start)
+    board, size = board_of(start), start["size"]
     moves, last = [], next((point(p) for _, p in reversed(start["moves"]) if p), None)
     walk = dict(board)
     for n, (c, p) in enumerate(line, 1):
-        what = describe_move(walk, c, point(p), last) if p else "passes"
-        moves.append({"n": n, "color": c, "point": p, "where": board_point(point(p)) if p else "pass", "what": what})
+        what = describe_move(walk, c, point(p), last, size) if p else "passes"
+        moves.append({"n": n, "color": c, "point": p, "where": board_point(point(p), size) if p else "pass", "what": what})
         if p:
-            play(walk, c, point(p))
+            play(walk, c, point(p), size)
             last = point(p)
 
     own0, own1 = before["ownership"], after["ownership"]
-    at = lambda own, p: own[p[1] * 19 + p[0]]
+    at = lambda own, p: own[p[1] * size + p[0]]
     text = []
 
     def lead(score):
@@ -560,17 +578,17 @@ def explain(start, line, style, styled):
             changes.append((abs(now - was) * len(group), group, c, was, now))
     for _, group, c, was, now in sorted(changes, key=lambda x: -x[0])[:3]:
         cx, cy = sum(p[0] for p in group) / len(group), sum(p[1] for p in group) / len(group)
-        where = board_point(min(group, key=lambda p: (abs(p[0] - cx) + abs(p[1] - cy), p)))
+        where = board_point(min(group, key=lambda p: (abs(p[0] - cx) + abs(p[1] - cy), p)), size)
         name = f"{NAMES[c]}'s stone at {where}" if len(group) == 1 else f"{NAMES[c]}'s {len(group)} stones around {where}"
         percent = lambda v: f"{round(50 + 50 * v)}%"
         verb = "safer" if now > was else "weaker"
         text.append(f"{name} end{'s' * (len(group) == 1)} up {verb}: {percent(now)} likely to live, from {percent(was)}.")
 
     areas = {}
-    for y in range(19):
-        for x in range(19):
+    for y in range(size):
+        for x in range(size):
             if (x, y) not in board and (x, y) not in walk:
-                name = region_name((x, y))
+                name = region_name((x, y), size)
                 areas[name] = areas.get(name, 0) + at(own1, (x, y)) - at(own0, (x, y))
     for name, gain in sorted(areas.items(), key=lambda a: -abs(a[1]))[:2]:
         if abs(gain) >= 3:

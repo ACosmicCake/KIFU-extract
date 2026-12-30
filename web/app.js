@@ -142,7 +142,7 @@ function library(view) {
   const picker = h("input", { type: "file", accept: "application/pdf,.pdf", hidden: true, onchange: () => { add(picker.files[0]); picker.value = ""; } });
   const offers = h("div", { class: "offers" });
   const drop = h("div", { class: "drop" },
-    h("div", {}, h("strong", {}, "Add a book"), h("p", {}, "Drop a PDF here. Made for scanned problem books captioned “Problem 12. Black to play”.")),
+    h("div", {}, h("strong", {}, "Add a book"), h("p", {}, "Drop the PDF of a go book here: scanned or digital, problems or lessons. Text is read in English.")),
     h("div", { class: "row" }, offers, h("button", { onclick: () => picker.click() }, "Choose a PDF…")), picker);
 
   async function add(file) {
@@ -172,17 +172,17 @@ function library(view) {
           ? h("button", { onclick: act(() => api(`books/${b.id}/cancel`, {})) }, "Stop")
           : [h("button", { class: "primary", onclick: act(() => api(`books/${b.id}/convert`, {})) }, b.pagesDone ? "Resume" : "Read the book"), remove]));
     }
-    if (!b.problems) {
+    if (!b.problems && !b.examples) {
       return h("article", { class: "book" }, h("div", { class: "bookMain" }, h("h2", {}, b.title),
-        h("p", { class: "error" }, "No problems were found in this PDF. The app looks for go diagrams captioned “Problem 12. Black to play”.")), h("div", { class: "row" }, remove));
+        h("p", { class: "error" }, "No go diagrams were found in this PDF.")), h("div", { class: "row" }, remove));
     }
     return h("article", { class: "book" },
       h("div", { class: "bookMain" }, h("h2", {}, h("a", { href: `#/study/${b.id}` }, b.title)),
-        h("progress", { max: b.problems, value: b.solved, "aria-label": "Problems solved" }),
-        h("p", {}, `${b.solved} of ${b.problems} solved`, b.revisit ? ` · ${b.revisit} to revisit` : "",
+        h("progress", { max: b.problems || b.examples, value: b.problems ? b.solved : b.seen, "aria-label": "Progress" }),
+        h("p", {}, b.problems ? `${b.solved} of ${b.problems} solved` : `${b.seen} of ${b.examples} diagrams read`, b.problems && b.examples ? ` · ${b.examples} other diagrams` : "", b.revisit ? ` · ${b.revisit} to revisit` : "",
           b.unsure ? [" · ", h("a", { href: `#/review/${b.id}` }, `${b.unsure} diagram${b.unsure > 1 ? "s" : ""} worth checking`)] : "")),
       h("div", { class: "row" },
-        h("a", { class: "button primary", href: `#/study/${b.id}` }, b.last ? `Continue with Problem ${b.last}` : "Start studying"),
+        h("a", { class: "button primary", href: `#/study/${b.id}` }, b.last ? `Continue with ${b.last.name}` : "Start studying"),
         h("a", { class: "button", href: `/api/books/${b.id}/sgf.zip`, download: "" }, "Export SGF files"), remove));
   }
 

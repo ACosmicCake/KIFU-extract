@@ -49,7 +49,7 @@ def cancel(book):
 
 
 def progress(book, body):
-    return book.update_progress(int(body["num"]), body.get("status"), body.get("revisit"))
+    return book.update_progress(str(body["key"]), body.get("status"), body.get("revisit"))
 
 
 def edit(book, diagram, body):
@@ -81,11 +81,11 @@ def engine_switch(on):
 
 def analyse(body):
     return katago.analyse(katago.clean_position(body["position"]), slot=str(body.get("slot", "")) or None,
-                          share=0.3 if body.get("quick") else 1.0)
+                          share=0.3 if body.get("quick") else 1.0, near=body.get("near", []))
 
 
 def judge(body):
-    return katago.judge(katago.clean_position(body["position"]), body["move"])
+    return katago.judge(katago.clean_position(body["position"]), body["move"], body.get("near", []))
 
 
 def style_move(body):
@@ -192,16 +192,19 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, f.read(), kind + "; charset=utf-8")
 
     def send_download(self, path):
-        m = re.fullmatch(BOOK + r"/(?:diagram/([0-9-]+)\.png|sgf/(\d+)|sgf\.zip)", path)
+        m = re.fullmatch(BOOK + r"/(?:diagram/([0-9-]+)\.png|sgf/([\w-]+)|sgf\.zip)", path)
         if not m:
             return False
-        book, diagram, num = Book(m.group(1)), m.group(2), m.group(3)
+        book, diagram, key = Book(m.group(1)), m.group(2), m.group(3)
         if diagram:
             self.reply(200, book.picture(diagram), "image/png", [("Cache-Control", "max-age=86400")])
             return True
-        name = f"Problem_{num}.sgf" if num else f"{book.meta['title']}.zip"
-        data = book.sgf(int(num)).encode("utf-8") if num else book.sgf_zip()
-        self.reply(200, data, "application/x-go-sgf" if num else "application/zip",
+        if key:
+            name, text = book.sgf(key)
+            data = text.encode("utf-8")
+        else:
+            name, data = f"{book.meta['title']}.zip", book.sgf_zip()
+        self.reply(200, data, "application/x-go-sgf" if key else "application/zip",
                    [("Content-Disposition", f"attachment; filename*=UTF-8''{quote(name)}")])
         return True
 

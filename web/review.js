@@ -1,9 +1,9 @@
 // The Review screen: the scanned diagram next to what was read from it, with
 // tools to correct stones, numbers, letters and text.
 import { api, fail, h, setPlace, store, toast } from "./app.js";
-import { Board } from "./go.js";
+import { Board, setSize } from "./go.js";
 
-const TOOLS = [["B", "Black stone"], ["W", "White stone"], ["erase", "Erase"], ["num", "Number"], ["letter", "Letter"], ["mark", "Triangle"]];
+const TOOLS = [["B", "Black stone"], ["W", "White stone"], ["erase", "Erase"], ["num", "Number"], ["letter", "Letter"], ["triangle", "Triangle"], ["square", "Square"], ["circle", "Circle"], ["cross", "Cross"]];
 
 export function review(view, book, diagrams) {
   let current, draft, dirty = false, tool = "B", nextNumber = 1, nextLetter = "A", filter = store.get("reviewFilter", "unsure");
@@ -25,7 +25,7 @@ export function review(view, book, diagrams) {
       h("div", { class: "filters", role: "group", "aria-label": "Show" }, Object.entries(names).map(([k, name]) =>
         h("button", { "aria-pressed": String(filter === k), onclick: () => { store.set("reviewFilter", (filter = k)); drawList(); } }, name))),
       h("div", { class: "rows" }, shown().map(d => h("a", { href: `#/review/${book.id}/${d.id}`, class: unsure(d) ? "unsure" : d.edited ? "checked" : "", "aria-current": d === current ? "true" : null },
-        d.caption, h("small", {}, `page ${d.page + 1}`)))));
+        d.title, h("small", {}, `page ${d.page + 1}`)))));
     list.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
   }
 
@@ -34,7 +34,7 @@ export function review(view, book, diagrams) {
     board.show({
       position: new Map(stones.map(([p, s]) => [p, s.color])),
       numbers: new Map(stones.filter(([, s]) => s.num || s.labelled).map(([p, s]) => [p, s.num || "?"])),
-      marks: stones.filter(([, s]) => s.marked).map(([p]) => p), labels: new Map(Object.entries(draft.letters)),
+      marks: new Map([...stones.filter(([, s]) => s.marked).map(([p, s]) => [p, s.marked === true ? "triangle" : s.marked]), ...Object.entries(draft.shapes)]), labels: new Map(Object.entries(draft.letters)),
     });
   }
 
@@ -52,17 +52,19 @@ export function review(view, book, diagrams) {
     const s = draft.stones[p];
     if (tool === "B" || tool === "W") {
       if (s?.color === tool) delete draft.stones[p];
-      else { draft.stones[p] = { num: null, marked: false, ...s, color: tool, labelled: false }; delete draft.letters[p]; }
+      else { draft.stones[p] = { num: null, marked: false, ...s, color: tool, labelled: false }; delete draft.shapes[p]; }
     } else if (tool === "erase") {
-      delete draft.stones[p]; delete draft.letters[p];
+      delete draft.stones[p]; delete draft.letters[p]; delete draft.shapes[p];
     } else if (tool === "letter") {
-      if (s) return toast("Letters go on empty points");
       if (draft.letters[p]) delete draft.letters[p];
       else { draft.letters[p] = nextLetter; nextLetter = String.fromCharCode(nextLetter.charCodeAt(0) + (/[yz]/i.test(nextLetter) ? 0 : 1)); }
+    } else if (tool !== "num") {
+      if (s) { s.marked = s.marked === tool ? false : tool; s.num = null; s.labelled = false; }
+      else if (draft.shapes[p] === tool) delete draft.shapes[p];
+      else draft.shapes[p] = tool;
     } else {
       if (!s) return toast("Click a stone");
-      if (tool === "mark") s.marked = !s.marked;
-      else if (s.num) s.num = null;
+      if (s.num) s.num = null;
       else { s.num = nextNumber++; s.marked = false; }
       s.labelled = false;
     }
@@ -72,8 +74,8 @@ export function review(view, book, diagrams) {
 
   function drawHead() {
     const at = shown().indexOf(current);
-    const answer = book.problems.find(p => p.num === current.problem)?.answers.findIndex(a => a.id === current.id) ?? -1;
-    head.replaceChildren(h("h1", {}, current.caption), h("span", { class: "spacer" }),
+    const answer = book.problems.find(p => p.key === current.problem && p.kind === "problem")?.answers.findIndex(a => a.id === current.id) ?? -1;
+    head.replaceChildren(h("h1", {}, current.title), h("span", { class: "spacer" }),
       current.edited && h("button", { class: "quiet", onclick: () => save(null) }, "Undo my corrections") || "",
       current.problem && h("a", { class: "button", href: `#/study/${book.id}/${current.problem}${answer >= 0 ? `/${answer + 1}` : ""}` }, "See it in Study") || "",
       at < shown().length - 1 && h("button", { class: "skip", onclick: next }, "Skip") || "",
@@ -84,7 +86,18 @@ export function review(view, book, diagrams) {
   function drawForm() {
     const field = (label, name, rows) => h("label", { class: "field" }, label,
       h(rows > 1 ? "textarea" : "input", { rows: rows > 1 ? rows : null, value: draft[name], oninput: e => { draft[name] = e.target.value; dirty = true; drawHead(); } }));
-    form.replaceChildren(field("Caption", "caption", 1), field(/to play/i.test(draft.caption) ? "Question" : "Explanation", "description", 5),
+    // Move the whole diagram when the app put it on the wrong part of the board.
+    const [, , columns, rows] = draft.region, whole = columns === draft.size && rows === draft.size;
+    const slide = (dx, dy) => {
+      const [col, row] = draft.region, name = p => String.fromCharCode(p.charCodeAt(0) + dx, p.charCodeAt(1) + dy);
+      if (col + dx < 0 || row + dy < 0 || col + dx + columns > draft.size || row + dy + rows > draft.size) return toast("That is the edge of the board");
+      for (const k of ["stones", "letters", "shapes"]) draft[k] = Object.fromEntries(Object.entries(draft[k]).map(([p, v]) => [name(p), v]));
+      draft.region = [col + dx, row + dy, columns, rows];
+      change();
+    };
+    form.replaceChildren(whole ? "" : h("div", { class: "row" }, h("span", {}, "Move the diagram on the board"),
+      ...[["←", -1, 0, "left"], ["→", 1, 0, "right"], ["↑", 0, -1, "up"], ["↓", 0, 1, "down"]].map(([t, dx, dy, way]) => h("button", { "aria-label": `Move ${way}`, onclick: () => slide(dx, dy) }, t))),
+      field("Caption (“Problem 12. Black to play”, “Problem 12: Correct Answer” or “Dia. 3”)", "caption", 1), field(/to play/i.test(draft.caption) ? "Question" : "Explanation", "description", 5),
       ...(draft.notes ? [field("Note under the diagram (such as “8: connects at 1”)", "notes", 1)] : []));
   }
 
@@ -98,7 +111,7 @@ export function review(view, book, diagrams) {
     const { id } = current;
     try {
       const was = shown(), after = was[was.indexOf(current) + 1];
-      await api(`books/${book.id}/diagram/${id}`, { edit: content && (({ stones, letters, caption, description, notes }) => ({ stones, letters, caption, description, notes }))(content) });
+      await api(`books/${book.id}/diagram/${id}`, { edit: content && (({ stones, letters, shapes, caption, description, notes, size, region: [col, row, columns, rows] }) => ({ stones, letters, shapes, caption, description, notes, size, col, row, columns, rows }))(content) });
       // A corrected problem position changes how its answers are read too.
       [diagrams, book] = await Promise.all([api(`books/${book.id}/review`), api(`books/${book.id}`)]);
       dirty = false;
@@ -113,6 +126,7 @@ export function review(view, book, diagrams) {
     current = found;
     draft = structuredClone(found);
     dirty = false;
+    setSize(found.size);
     nextNumber = 1 + Math.max(0, ...Object.values(draft.stones).map(s => s.num || 0));
     nextLetter = "A";
     if (id !== found.id) history.replaceState(null, "", `#/review/${book.id}/${found.id}`);

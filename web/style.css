@@ -63,6 +63,9 @@ main { flex: 1; outline: none; }
 .filters { display: flex; }
 .filters button { flex: 1; padding: .3rem .3rem; font-size: .86rem; border-radius: 0; margin-left: -1px; }
 .filters button:first-child { border-radius: 7px 0 0 7px; } .filters button:last-child { border-radius: 0 7px 7px 0; }
+.study .rows { display: grid; }
+.rows h4 { margin: .5rem 0 .1rem; font-size: .78rem; font-weight: 600; color: var(--soft); }
+.study .rows a.seen { color: var(--soft); } .study .rows a.star::after { content: "★"; color: var(--warn); margin-left: auto; }
 .numbers { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; overflow-y: auto; align-content: start; min-height: 0; padding: 2px; }
 .numbers a { position: relative; text-align: center; padding: .3rem 0; border-radius: 6px; background: var(--panel); border: 1px solid var(--line); color: var(--ink); text-decoration: none; font-size: .85rem; font-variant-numeric: tabular-nums; }
 .numbers a:hover { border-color: var(--act); }
@@ -86,7 +89,7 @@ main { flex: 1; outline: none; }
 .ghost { opacity: .5; pointer-events: none; }
 .num { font-size: .58px; font-weight: 600; } .num.len2 { font-size: .5px; } .num.len3 { font-size: .4px; }
 .onB { fill: #fff; } .onW { fill: #17201c; } .num.last.onB { fill: #ffb9a6; } .num.last.onW { fill: #b23a22; }
-.mark { fill: none; stroke-width: .06; } .mark.onB { stroke: #fff; } .mark.onW { stroke: #17201c; } .lastDot.onB { fill: #ff9c82; } .lastDot.onW { fill: #b23a22; }
+.mark { fill: none; stroke-width: .06; } .mark.onB { stroke: #fff; } .mark.onW { stroke: #17201c; } .mark.onBoard { stroke: #2c1f08; } .lastDot.onB { fill: #ff9c82; } .lastDot.onW { fill: #b23a22; }
 .letter { font-size: .64px; font-weight: 700; fill: #2c1f08; }
 .hint { fill: #96650a; opacity: .92; } .hint.top { fill: #0f6a50; } .hint.fine { fill: #46795b; } .hint.poor { fill: #a8472f; }
 .hintText { font-size: .32px; font-weight: 600; fill: #fff; }

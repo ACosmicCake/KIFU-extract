@@ -1,8 +1,8 @@
 # KIFU
 
-Turns a scanned book of go problems (built for *Get Strong at Attacking*) into
-something you can study on a board: try each problem, step through the book's
-answers, and ask KataGo about any position. It runs on your own computer, in
+Turns the PDF of a go book, scanned or digital, into something you can study on
+a board: try each problem, step through the book's answers and diagrams, and
+ask KataGo about any position. It runs on your own computer, in
 your browser, without an account or an internet connection.
 
 ## Start
@@ -33,7 +33,9 @@ through them. Mentions such as "Problem 130" are links.
 - *KataGo plays it out* continues from the position on the board in a style of
   your choice, then explains what the line achieves: best, simple, territory,
   influence, or as a 9-dan, 1-dan, 5-kyu or 1990s professional would play.
+- *Play 8 more moves* extends KataGo's line as often as you like.
 - Click the board during any line to try your own move.
+- Lessons ("Dia. 3", "Figure 2") appear under *Diagrams* next to the problems.
 
 | Key | | Key | |
 |---|---|---|---|
@@ -65,12 +67,13 @@ python pdf_to_sgf.py Get_Strong_at_Attacking.pdf [output_dir] [first_page-last_p
 
 ## How a page is read
 
-1. Pages are rendered at 360 dpi. Diagrams are found by their grid lines,
-   straightened, and fitted with an even 19-line grid. Partial diagrams are
-   placed by checking which sides are real board edges.
-2. Each intersection is classified as empty, black or white. Numbers and letters
-   are read with Tesseract, triangle markers by their shape.
-3. Captions and explanations come from the PDF's text layer.
+1. Diagrams are found by their grid lines, straightened and brought to one
+   scale. Partial diagrams are placed by checking which sides are real board
+   edges, with the star points as a second opinion. 9x9 and 13x13 boards work.
+2. Each intersection is classified as empty, black or white. Numbers, letters
+   and marks are read by a small network (`glyphs.npz`, see `tools/`).
+3. Captions and explanations come from the PDF's text layer, or from Tesseract
+   (English) where there is none. Two-page spreads are split.
 4. Answers are compared with their problem: numbered stones become moves, other
    new stones become setup, and notes such as "8: connects at 1" are applied.
    Whatever was unclear is listed in Review.
@@ -79,7 +82,8 @@ python pdf_to_sgf.py Get_Strong_at_Attacking.pdf [output_dir] [first_page-last_p
 
 | File | |
 |---|---|
-| `pdf_to_sgf.py` | reads pages, assembles problems, writes SGF |
+| `boards.py` | finds and reads the diagrams on a page |
+| `pdf_to_sgf.py` | captions and texts, assembles problems, writes SGF |
 | `library.py` | stored books, corrections, progress |
 | `engine.py` | KataGo: analysis, styles, explanations |
 | `app.py` | the local web server |
