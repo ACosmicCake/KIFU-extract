@@ -11,6 +11,7 @@ and write them as SGF files.
 An answer is compared with its problem: numbered stones become the moves,
 other new stones become setup stones.
 """
+import difflib
 import os
 import re
 import sys
@@ -54,7 +55,7 @@ CAPTIONS = [(kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
     ("answer", rf"^(?P<num>\d+)\s*[.,:)]?\s*(?P<title>{TITLES}\b.*)$"),
     ("side", rf"^{SIDE}\W*$"),
     ("bare", rf"^(?P<title>(?:Correct Answer|Failure|Variation|Continuation|Wrong Answer)(?:\s+\d+)?)\W*$"),
-    ("diagram", rf"^{DIAGRAM}\s*(?P<num>\d+)\b\s*(?P<title>.*)$"),
+    ("diagram", rf"^{DIAGRAM}\s*(?P<num>\d+\b|[IlL|\]!](?=[\s.,:]|$))\s*(?P<title>.*)$"),
     ("heading", rf"^{PROBLEM}\s*(?P<num>\d+)\W*$"),
 )]
 HEADING = CAPTIONS[-1][1]
@@ -71,17 +72,29 @@ def read_caption(text):
         if not m:
             continue
         g = m.groupdict()
-        out = {"kind": kind, "bare_number": text[:1].isdigit(), "num": int(g["num"]) if g.get("num") else None, "title": (g.get("title") or "").strip(),
+        num = g.get("num")
+        out = {"kind": kind, "bare_number": text[:1].isdigit(), "num": (int(num) if num.isdigit() else 1) if num else None, "title": spell_title(g.get("title") or ""),
                "turn": g["side"][0].upper() if g.get("side") else None}
         if kind == "diagram":
             out["label"] = diagram_label(g["word"], out["num"])
-            out["title"] = re.sub(r"^[\s.,:;(]+|[\s).]+$", "", out["title"])
+            out["title"] = spell_title(re.sub(r"^[\s.,:;(]+|[\s).|]+$", "", out["title"]))
             if len(out["title"]) > 60 or len(out["title"].split()) > 6:  # a sentence that mentions a diagram
                 return None
             if re.match(r"for\b|\W|\d+\s*[-\u2013]\s*\d+\W*$", out["title"]) or len(re.findall(r"[a-z]{3}", out["title"])) == 0:
                 out["title"] = ""
         return out
     return None
+
+
+def spell_title(title):
+    """Titles are printed small and in italics: "Fatlure" is "Failure"."""
+    m = re.match(r"([A-Za-z]{5,12})(.*)$", title.strip())
+    if not m:
+        return title.strip()
+    known = {w.lower(): w for w in ("Correct", "Failure", "Variation", "Continuation", "Wrong", "Reference", "Solution")}
+    close = difflib.get_close_matches(m.group(1).lower(), known, 1, 0.7)
+    word = m.group(1) if not close or m.group(1).lower() == close[0] else known[close[0]]
+    return (word + m.group(2)).strip()
 
 
 def diagram_label(word, num):
@@ -415,7 +428,7 @@ def analyse_leaf(page, words, boards, x0, x1):
         if not text:
             other = [(x0, bx0 - 4), (bx1 + 4, x1)]
             beside = max((join([l["text"] for l in lines_in(words, a, b, by0, by1)]) for a, b in other if b - a > 60), key=len, default="")
-        d = {"box": box, "size": board["size"], "region": board["region"], "sure": board["sure"], "stones": board["stones"],
+        d = {"box": box, "size": board["size"], "fold": board["fold"], "region": board["region"], "sure": board["sure"], "stones": board["stones"],
              "letters": board["letters"], "shapes": board["shapes"], "description": text, "notes": notes, "beside": beside if len(beside) > 30 else "",
              "caption": caption_text(caption, side, heading), "info": dict(caption or {"kind": "none", "num": None, "title": "", "turn": None})}
         if side:
@@ -847,6 +860,9 @@ def finish(d, texts, used):
     """One item as the app and the SGF writer use it."""
     size = d.get("size", 19)
     example = d["item"] == "example"
+    for part in [d] + d["answers"]:
+        if part.get("fold") and not part.get("edited"):
+            part["issues"].append("The diagram runs into the fold of the book; its outer lines may be missing")
     if not d.get("sure", True) and not d.get("edited"):
         d["issues"].append("Which part of the board this shows is a guess")
     initial = {p: s["color"] for p, s in d["stones"].items() if not (example and (s["num"] is not None or s["labelled"]))}

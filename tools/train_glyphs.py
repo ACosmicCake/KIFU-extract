@@ -13,6 +13,7 @@ import glob
 import os
 import pickle
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 import cv2
 import numpy as np
@@ -150,16 +151,31 @@ def dataset(n, all_fonts, real=()):
     return np.array(x, np.float32), np.array(y)
 
 
+def part(args):
+    global rng
+    seed, n, real = args
+    rng = np.random.default_rng(seed)
+    return dataset(n, fonts(), real)
+
+
+def big_dataset(n, real, seed, workers=6):
+    with ProcessPoolExecutor(workers) as pool:
+        parts = list(pool.map(part, [(seed + i, n // workers, real) for i in range(workers)]))
+    return np.concatenate([x for x, _ in parts]), np.concatenate([y for _, y in parts])
+
+
 def main():
-    all_fonts = fonts()
-    print(len(all_fonts), "fonts")
+    print(len(fonts()), "fonts")
     real = pickle.load(open(sys.argv[1], "rb")) if len(sys.argv) > 1 else []
-    x, y = dataset(110000, all_fonts, real)
+    x, y = big_dataset(132000, real, 100)
     print("data", x.shape)
-    net = MLPClassifier((256, 128), batch_size=256, learning_rate_init=0.0012, alpha=1e-4, max_iter=26, verbose=True, random_state=1)
+    net = MLPClassifier((256, 128), batch_size=256, learning_rate_init=0.0012, alpha=1e-4, max_iter=20, verbose=True, random_state=1)
     net.fit(x, y)
-    tx, ty = dataset(6000, all_fonts)
+    tx, ty = big_dataset(6000, [], 900)
     print("accuracy on new glyphs:", round(net.score(tx, ty), 4))
+    if real:
+        x, y = np.array([glyph_features(m) for _, m in real], np.float32), np.array([GLYPHS.index(n) for n, _ in real])
+        print("on the real ones:", round(net.score(x, y), 4))
     out = os.path.join(os.path.dirname(__file__), "..", "glyphs.npz")
     np.savez_compressed(out, **{f"w{i}": w.astype(np.float16) for i, w in enumerate(net.coefs_)},
                         **{f"b{i}": b.astype(np.float16) for i, b in enumerate(net.intercepts_)})

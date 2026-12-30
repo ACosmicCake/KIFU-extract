@@ -5,6 +5,7 @@ read_boards(page) returns one dict per diagram:
   box      (x0, y0, x1, y1) on the page, in points
   size     9, 13 or 19
   region   (column, row, columns, rows): the part of the board it shows
+  fold     True if it runs into the dark fold of a scanned book
   sure     False if it is a guess where on the board that part lies
   stones   {(col, row): {color, num, marked, labelled}}; marked is False or a
            shape, labelled means there is a number, num is None if unreadable
@@ -217,22 +218,47 @@ def board_grid(img, offset, w, hgt, level, length, bridge):
                     has_stubs(hb.T, ink.T, xs[-1], 1, step, ys), has_stubs(vb, ink, ys[-1], 1, step, xs))}
 
 
-def find_grids(dark, level):
-    """Every board grid in an image: dicts with its lines and the crop `img`."""
+def board_outlines(dark, level, fold, length):
+    """Outlines of everything on the page that hangs together with grid lines."""
     ink = (dark > level).astype(np.uint8) * 255
-    length = int(DPI * 0.2)
+    ink[fold > 0] = 0
     h, v = line_masks(ink, length)
     grid = cv2.dilate(h | v, np.ones((11, 11), np.uint8))
     # Stones interrupt the lines, but everything on a board touches something
     # else on it: add all ink that hangs together with the lines.
     n, blobs, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(ink, np.ones((3, 3), np.uint8)), connectivity=8)
     lines_in = np.bincount(blobs[(h | v) > 0], minlength=n)
-    big = [i for i in range(1, n) if lines_in[i] > 4 * length and min(stats[i, 2:4]) > DPI * 0.5 and max(stats[i, 2:4]) < 0.9 * max(dark.shape)]
-    if big:
-        grid |= np.isin(blobs, big).astype(np.uint8) * 255
-    contours, _ = cv2.findContours(grid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    found = []
-    for c in contours:
+    big = [0] + [255 * bool(lines_in[i] > 4 * length and min(stats[i, 2:4]) > DPI * 0.5 and max(stats[i, 2:4]) < 0.9 * max(dark.shape)) for i in range(1, n)]
+    if any(big):
+        grid |= np.array(big, np.uint8)[blobs]
+    return cv2.findContours(grid, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+
+
+def find_grids(dark, level):
+    """Every board grid in an image: dicts with its lines and the crop `img`."""
+    length = int(DPI * 0.2)
+    # The shadow in the fold of a book is one solid area, larger than any stone.
+    # Diagrams run into it, so take it away.
+    ink = (cv2.resize(dark, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA) > level).astype(np.uint8) * 255
+    solid = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((25, 25), np.uint8)) | cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((75, 6), np.uint8))
+    fold = cv2.resize(cv2.dilate(solid, np.ones((9, 9), np.uint8)), dark.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    # Where lines are printed faintly a board falls apart, so look for faint ones
+    # first; the clear ones alone find boards that then run into something else.
+    found, left_over = look(dark, 0.6 * level, level, fold, length)
+    if left_over:
+        more, _ = look(dark, level, level, fold, length)
+        found += [m for m in more if not any(overlap(m["box"], b["box"]) for b in found)]
+    return found
+
+
+def overlap(a, b):
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def look(dark, line_level, level, fold, length):
+    """(The boards among the outlines at `line_level`, how many are none)."""
+    found, left_over = [], 0
+    for c in board_outlines(dark, line_level, fold, length):
         x, y, w, hgt = cv2.boundingRect(c)
         if w < DPI * 0.5 or hgt < DPI * 0.5:  # narrow strips of a board are used too
             continue
@@ -241,10 +267,23 @@ def find_grids(dark, level):
         # gaps only as a fallback keeps nearby caption text from turning into lines.
         own = ink_level(img)
         board = board_grid(img, offset, w, hgt, own, length, 1) or board_grid(img, offset, w, hgt, own, length, 9)
+        if not board or min(np.ptp(board["xs"]) / w, np.ptp(board["ys"]) / hgt) < 0.8:  # faint lines at one side?
+            faint = board_grid(img, offset, w, hgt, 0.6 * own, length, 1)
+            if faint and (not board or np.ptp(faint["xs"]) * np.ptp(faint["ys"]) > 1.05 * np.ptp(board["xs"]) * np.ptp(board["ys"])):
+                board = faint
         if board:
             board["box"] = (x, y, x + w, y + hgt)
+            # Lines that vanish in the shadow look like the board's edge. If the
+            # diagram is not cut off on the other side, it is on this one.
+            cut = board["cut"]
+            left, right = fold[y:y + hgt, max(0, x - 170):x + w // 4].any(), fold[y:y + hgt, x + 3 * w // 4:x + w + 170].any()
+            board["fold"] = bool((left or right) and len(board["xs"]) < 19 and not cut[0] and not cut[2])
+            if board["fold"]:
+                board["cut"] = (left, cut[1], right and not left, cut[3])
             found.append(board)
-    return found
+        else:
+            left_over += 1
+    return found, left_over
 
 
 def read_boards(page):
@@ -253,6 +292,7 @@ def read_boards(page):
     out = []
     for grid in find_grids(dark, ink_level(dark)):
         x0, y0, x1, y1 = box = [v / zoom for v in grid["box"]]
+        fold = grid["fold"]
         if not 0.82 * GRID < grid["step"] < 1.2 * GRID:  # look again at reading scale
             z = zoom * GRID / grid["step"]
             m = 0.7 * grid["step"] / zoom
@@ -265,7 +305,7 @@ def read_boards(page):
                 grid = dict(grid, img=cv2.resize(grid["img"], None, fx=f, fy=f, interpolation=cv2.INTER_LINEAR),
                             xs=grid["xs"] * f, ys=grid["ys"] * f, step=GRID)
         board = read_board(grid)
-        board["box"] = tuple(box)
+        board["box"], board["fold"] = tuple(box), fold
         out.append(board)
     return out
 
