@@ -25,6 +25,9 @@ DPI = 360  # native resolution of the scanned foreground layer
 SCALE = DPI / 72.0
 INK = 60   # darkness above the paper background that counts as ink
 
+# One thread per Tesseract call: the images are tiny and pages already run in parallel.
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
 if os.name == "nt" and not os.environ.get("TESSERACT_CMD"):
     default_tesseract = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
     if os.path.exists(default_tesseract):
@@ -242,7 +245,10 @@ def is_triangle(cc, glyphs):
 OCR_SETTINGS = [(56, 8, 0), (32, 7, 0), (40, 7, 1.0), (56, 13, 0)]
 
 
-def tesseract_digits(img, psm, height=56, blur=0):
+LETTERS = "ABCDEFGHJK"
+
+
+def tesseract_glyphs(img, psm, height=56, blur=0, alphabet="0123456789"):
     f = float(height) / max(1, img.shape[0])
     img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
     if blur:
@@ -250,7 +256,7 @@ def tesseract_digits(img, psm, height=56, blur=0):
     else:
         img = cv2.threshold(img, 128, 255, cv2.THRESH_BINARY)[1]
     img = cv2.copyMakeBorder(img, 24, 24, 24, 24, cv2.BORDER_CONSTANT, value=255)
-    text = pytesseract.image_to_string(img, config=f"--psm {psm} -c tessedit_char_whitelist=0123456789")
+    text = pytesseract.image_to_string(img, config=f"--psm {psm} -c tessedit_char_whitelist={alphabet}")
     return text.strip()
 
 
@@ -263,14 +269,14 @@ def ocr_digits(cc, glyphs):
     x1, y1 = max(g[2] for g in glyphs), max(g[3] for g in glyphs)
     img = np.where(np.isin(cc, ids), 0, 255).astype(np.uint8)
     for height, psm, blur in OCR_SETTINGS:
-        whole = tesseract_digits(img[y0:y1, x0:x1], psm, height, blur)
+        whole = tesseract_glyphs(img[y0:y1, x0:x1], psm, height, blur)
         if whole.isdigit() and len(whole) == len(glyphs):
             return int(whole)
     # Read glyph by glyph: two-digit labels are cramped and tesseract tends to
     # drop one of the digits.
     digits = ""
     for g in glyphs:
-        d = tesseract_digits(img[g[1]:g[3], g[0]:g[2]], 10)
+        d = tesseract_glyphs(img[g[1]:g[3], g[0]:g[2]], 10)
         if len(d) != 1:
             return None
         digits += d
@@ -280,7 +286,7 @@ def ocr_digits(cc, glyphs):
 CIRCLE = np.linspace(0, 2 * np.pi, 64, endpoint=False)
 
 
-def stone_outline(ink, cx, cy, step, color):
+def stone_outline(ink, cx, cy, step, color, reach=5):
     """Locate a stone's printed circle near (cx, cy): returns (cx, cy, radius).
     The radius is fixed: letting it vary makes touching neighbours win."""
     r = (0.48 if color == "B" else 0.46) * step
@@ -293,12 +299,39 @@ def stone_outline(ink, cx, cy, step, color):
             return on(x, y, r - 2) - on(x, y, r + 3)
         return on(x, y, r) - 0.5 * (on(x, y, r - 3) + on(x, y, r + 3))  # thin ring
 
-    x, y = max(((cx + dx, cy + dy) for dy in range(-5, 6) for dx in range(-5, 6)), key=lambda p: score(*p))
+    x, y = max(((cx + dx, cy + dy) for dy in range(-reach, reach + 1) for dx in range(-reach, reach + 1)), key=lambda p: score(*p))
     return x, y, r
 
 
+def read_letter(ink, cx, cy, step):
+    """The letter ("A") printed on an empty intersection, or None. The grid
+    lines stop short of a letter, so it stands free of everything around it."""
+    half = int(round(step * 0.5))
+    patch = ink[cy - half:cy + half + 1, cx - half:cx + half + 1].astype(np.uint8)
+    n, cc, stats, _ = cv2.connectedComponentsWithStats(patch, connectivity=8)
+    size = patch.shape[0]
+    best = None
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        free = x > 0 and y > 0 and x + w < size and y + h < size
+        central = abs(x + w / 2 - size / 2) < 0.2 * step and abs(y + h / 2 - size / 2) < 0.2 * step
+        if free and central and 0.35 * step < h < 0.8 * step and 0.2 * step < w < 0.75 * step:
+            if best is None or area > best[1]:
+                best = (i, area)
+    if best is None:
+        return None
+    x, y, w, h, _ = stats[best[0]]
+    img = np.where(cc[y:y + h, x:x + w] == best[0], 0, 255).astype(np.uint8)
+    for height, psm, blur in ((40, 10, 1.0), (32, 10, 0), (56, 8, 0)):
+        text = tesseract_glyphs(img, psm, height, blur, LETTERS)
+        if len(text) == 1:
+            return text
+    return None
+
+
 def read_board(board):
-    """Read every intersection. Returns {(col, row): {color, num, marked, labelled}}."""
+    """Read every intersection. Returns ({(col, row): {color, num, marked,
+    labelled}}, {(col, row): letter})."""
     dark, xs, ys, step = board["img"], board["xs"], board["ys"], board["step"]
     R = int(round(step * 0.7))
     yy, xx = np.mgrid[-R:R + 1, -R:R + 1]
@@ -324,12 +357,19 @@ def read_board(board):
     wide_ring, narrow_ring = ring(0.30, 0.62), ring(0.38, 0.54)
 
     ink = cv2.copyMakeBorder(dark, 2 * R, 2 * R, 2 * R, 2 * R, cv2.BORDER_CONSTANT, value=0) > INK
-    stones = {}
+    stones, letters = {}, {}
+
+    def empty(i, j, cx, cy):
+        letter = read_letter(ink, cx, cy, step)
+        if letter:
+            letters[(i + board["col0"], j + board["row0"])] = letter
+
     for j in range(len(ys)):
         for i in range(len(xs)):
             cx, cy = int(round(xs[i])) + 2 * R, int(round(ys[j])) + 2 * R
             patch = ink[cy - R:cy + R + 1, cx - R:cx + R + 1]
             if patch[disc].mean() < 0.5 and ring_fraction(cx, cy, wide_ring) < 0.6:
+                empty(i, j, cx, cy)
                 continue
             # Stones are not always printed exactly on the intersection, so
             # decide the colour only once the stone itself has been located.
@@ -340,9 +380,12 @@ def read_board(board):
             else:
                 color = "W"
                 sx, sy, r = stone_outline(ink, cx, cy, step, "W")
+                if ring_fraction(sx, sy, narrow_ring) < 0.5:  # printed further off the grid?
+                    sx, sy, r = stone_outline(ink, cx, cy, step, "W", reach=9)
                 # Scanned outlines can have gaps, while an empty point boxed in
                 # by four stones only reaches about 0.35 here.
                 if ring_fraction(sx, sy, narrow_ring) < 0.5:
+                    empty(i, j, cx, cy)
                     continue
                 patch = ink[sy - R:sy + R + 1, sx - R:sx + R + 1]
             stone = {"color": color, "num": None, "marked": False, "labelled": False}
@@ -360,7 +403,7 @@ def read_board(board):
                     stone["labelled"] = True
                     stone["num"] = ocr_digits(cc, glyphs)
             stones[(i + board["col0"], j + board["row0"])] = stone
-    return stones
+    return stones, letters
 
 
 # ---------------------------------------------------------------------------
@@ -509,13 +552,16 @@ def _analyse_page(pdf_path, page_num):
                 first = lines_in(words, cx0, cx1, by1 - 5, by1 + 35)[:1]
                 desc = paragraph(words, cx0, cx1, first[0]["bbox"][3]) if first else ""
 
+        stones, letters = read_board(board)
         results.append({
             "page": page_num,
             "pos": (by0, bx0),
+            "box": (bx0, by0, bx1, by1),
             "caption": text,
             "description": desc,
             "notes": notes,
-            "stones": read_board(board),
+            "stones": stones,
+            "letters": letters,
             # the part of the 19x19 board the diagram shows
             "region": (board["col0"], board["row0"], len(board["xs"]), len(board["ys"])),
         })
@@ -576,12 +622,16 @@ def sgf_point(p):
     return "abcdefghijklmnopqrs"[p[0]] + "abcdefghijklmnopqrs"[p[1]]
 
 
+def board_point(p):
+    """Board coordinates as players write them: (16, 3) -> "R16"."""
+    return "ABCDEFGHJKLMNOPQRST"[p[0]] + str(19 - p[1])
+
+
+BLANK_LINE = "\n\n"
+
+
 def sgf_text(s):
     return s.replace("\\", "\\\\").replace("]", "\\]")
-
-
-def sgf_points(prop, points):
-    return prop + "".join(f"[{sgf_point(p)}]" for p in sorted(points)) if points else ""
 
 
 def other(color):
@@ -594,9 +644,11 @@ NOTE_RE = re.compile(r"(\d{1,3})\s*[:;,]?\s*(?:[A-Za-z]+\s+){0,3}?(at|below|unde
 NOTE_OFFSETS = {"at": (0, 0), "below": (0, 1), "under": (0, 1), "above": (0, -1), "left of": (-1, 0), "right of": (1, 0)}
 
 
-def build_sequence(initial, diagram, region, notes, label):
+def build_sequence(initial, diagram, region, notes, issues, edited=False):
     """Turn an answer diagram into (setup_black, setup_white, removed, moves);
-    moves are (number, colour, point), point None for a move not on the diagram."""
+    moves are (number, colour, point), point None for a move not on the diagram.
+    Anything uncertain is described in `issues`. A diagram the user `edited` is
+    taken at its word: its numbers are not second-guessed."""
     numbered = {}
     unread = []
     for p, s in diagram.items():
@@ -604,6 +656,7 @@ def build_sequence(initial, diagram, region, notes, label):
             numbered.setdefault(s["num"], []).append((p, s["color"]))
         elif s["labelled"]:
             unread.append((p, s["color"], None))
+            issues.append(f"The number on the stone at {board_point(p)} could not be read")
 
     # Colour of the stones with odd numbers, by majority vote.
     votes = {"B": 0, "W": 0}
@@ -624,6 +677,10 @@ def build_sequence(initial, diagram, region, notes, label):
             # A misread, or a number repeated from an earlier diagram for
             # context: decide below which stone (if any) is this move.
             unread.extend((p, c, n) for p, c in entries)
+            if len(entries) > 1:
+                issues.append(f"The number {n} appears on {len(entries)} stones")
+            else:
+                issues.append(f"Move {n} at {board_point(entries[0][0])} has the wrong colour for its number")
 
     for n, where, m in NOTE_RE.findall(notes):
         n, m = int(n), int(m)
@@ -645,16 +702,16 @@ def build_sequence(initial, diagram, region, notes, label):
                 unread.remove(best)
             n += 1
         if unread:
-            print(f"    {label}: could not number stones at "
-                  + ", ".join(sgf_point(u[0]) for u in unread) + "; added as setup stones")
+            issues.append("Shown without a number: " + ", ".join(board_point(u[0]) for u in unread))
 
     # A last move standing apart from the rest, with a hole of its parity
     # earlier on, is a misread number (e.g. 16 read as 18).
-    while len(moves) > 1:
+    while len(moves) > 1 and not edited:
         top = max(moves)
         holes = [n for n in range(min(moves), top) if n not in moves and n % 2 == top % 2]
         if top - 1 in moves or not holes:
             break
+        issues.append(f"Read as {top} but taken as move {holes[0]}, at {board_point(moves[top])}")
         moves[holes[0]] = moves.pop(top)
 
     move_points = set(moves.values())
@@ -674,7 +731,7 @@ def build_sequence(initial, diagram, region, notes, label):
         for n in range(min(moves), max(moves) + 1):
             seq.append((n, color_of(n), moves.get(n)))
             if n not in moves:
-                print(f"    {label}: move {n} is not on the diagram; written as a pass")
+                issues.append(f"Move {n} is not on the diagram; written as a pass")
                 continue
             p = moves[n]
             if p in position and position[p] == start.get(p):
@@ -688,44 +745,6 @@ def build_sequence(initial, diagram, region, notes, label):
                          and c0 <= p[0] < c0 + ncols and r0 <= p[1] < r0 + nrows}
     return setup_b, setup_w, removed, seq
 
-
-def create_sgf(num, problem, answers):
-    initial = {p: s["color"] for p, s in problem["stones"].items()}
-    turn = "B" if problem["turn"].lower() == "black" else "W"
-    marked = {p for p, s in problem["stones"].items() if s["marked"]}
-
-    comment = problem["caption"] + ("\n\n" + problem["description"] if problem["description"] else "")
-    out = [f"(;GM[1]FF[4]CA[UTF-8]SZ[19]AP[KIFU-extract]GN[Problem {num}]PL[{turn}]\n"]
-    out.append(sgf_points("AB", {p for p, c in initial.items() if c == "B"}))
-    out.append(sgf_points("AW", {p for p, c in initial.items() if c == "W"}))
-    out.append(sgf_points("TR", marked))
-    out.append(f"\nC[{sgf_text(comment)}]\n")
-
-    for ans in answers:
-        setup_b, setup_w, removed, seq = build_sequence(initial, ans["stones"], ans["region"], ans["notes"], ans["caption"])
-        comment = "\n\n".join(t for t in (ans["caption"], ans["notes"], ans["description"]) if t)
-        marks = sgf_points("TR", {p for p, s in ans["stones"].items() if s["marked"]})
-        out.append("(")
-        setup = sgf_points("AB", setup_b) + sgf_points("AW", setup_w) + sgf_points("AE", removed)
-        if setup or not seq:
-            out.append(f";{setup}{marks}C[{sgf_text(comment)}]")
-            comment = None
-        for k, (n, color, p) in enumerate(seq):
-            out.append(f"\n;{color}[{sgf_point(p) if p else ''}]")
-            if comment and k == 0:
-                out.append(f"{marks}C[{sgf_text(comment)}]")
-            elif p is None:
-                out.append(f"C[{color_name(color)} {n} is not shown in the diagram.]")
-        out.append(")\n")
-    out.append(")\n")
-    return "".join(out)
-
-
-def color_name(color):
-    return "Black" if color == "B" else "White"
-
-
-# ---------------------------------------------------------------------------
 
 def position_match(problem, diagram):
     """Fraction of the problem's stones (within the diagram's visible part)
@@ -753,6 +772,149 @@ def reading_order(diagrams):
     return out
 
 
+def assemble(diagrams):
+    """Group the diagrams read from a book into problems with their answers.
+    Returns (problems, messages). Points are SGF coordinates ("qd")."""
+    messages = []
+    problems, answers = {}, {}
+    last_num = None
+    for d in reading_order(diagrams):
+        d = dict(d, issues=list(d.get("issues", [])))
+        m = PROBLEM_RE.match(d["caption"])
+        if m:
+            num = int(m.group(1))
+            if num in problems:
+                messages.append(f"page {d['page'] + 1}: duplicate diagram for Problem {num}; keeping the first")
+                continue
+            d["turn"] = m.group(2)[0].upper()
+            d["caption"] = f"Problem {num}. {m.group(2).capitalize()} to play"
+            problems[num] = d
+            continue
+        m = ANSWER_RE.match(d["caption"])
+        if m:
+            num, title = int(m.group(1)), m.group(2).strip()
+        elif last_num is not None:  # bare "Failure 2": continues the previous answer's problem
+            num, title = last_num, d["caption"]
+        else:
+            continue
+        last_num = num
+        d["title"], d["caption"] = title, f"Problem {num}: {title}"
+        answers.setdefault(num, []).append(d)
+
+    # The book occasionally mislabels an answer diagram (e.g. Problem 50's
+    # variations captioned "Problem 51"). An answer diagram contains nearly all
+    # of its problem's stones, so move a diagram that clearly fits its
+    # neighbour's position instead.
+    for num in sorted(answers):
+        for d in list(answers[num]):
+            fit = position_match(problems.get(num), d)
+            if d.get("edited") or (fit is not None and fit >= 0.6):
+                continue
+            for other_num in (num - 1, num + 1):
+                if (position_match(problems.get(other_num), d) or 0) >= 0.85:
+                    d["issues"].append(f"The book captions this as Problem {num}, but the stones are Problem {other_num}'s")
+                    messages.append(f"page {d['page'] + 1}: '{d['caption']}' matches the position of "
+                                    f"Problem {other_num}, not {num}; moved there")
+                    answers[num].remove(d)
+                    d["caption"] = f"Problem {other_num}: {d['title']}"
+                    answers.setdefault(other_num, []).append(d)
+                    break
+
+    out = []
+    for num in sorted(problems):
+        d = problems[num]
+        initial = {p: s["color"] for p, s in d["stones"].items()}
+        for p, s in d["stones"].items():
+            if s["num"] is None and s["labelled"]:
+                d["issues"].append(f"The label on the stone at {board_point(p)} could not be read")
+        problem = {
+            "num": num, "turn": d["turn"], "caption": d["caption"], "text": d["description"],
+            "id": d.get("id"), "page": d["page"], "issues": d["issues"],
+            "black": points(p for p, c in initial.items() if c == "B"),
+            "white": points(p for p, c in initial.items() if c == "W"),
+            "marks": points(p for p, s in d["stones"].items() if s["marked"]),
+            "labels": labels_of(d, numbers=True),
+            "answers": [],
+        }
+        for a in answers.get(num, []):
+            setup_b, setup_w, removed, seq = build_sequence(
+                initial, a["stones"], a["region"], a["notes"], a["issues"], a.get("edited", False))
+            if not a["description"]:
+                a["issues"].append("No explanation was found for this diagram")
+            problem["answers"].append({
+                "title": a["title"], "caption": a["caption"], "notes": a["notes"], "text": a["description"],
+                "id": a.get("id"), "page": a["page"], "issues": a["issues"],
+                "black": points(setup_b), "white": points(setup_w), "removed": points(removed),
+                "moves": [[n, c, sgf_point(p) if p else ""] for n, c, p in seq],
+                "marks": points(p for p, s in a["stones"].items() if s["marked"]),
+                "labels": labels_of(a),
+            })
+        out.append(problem)
+    orphans = sorted(set(answers) - set(problems))
+    if orphans:
+        messages.append("Answer diagrams without a problem diagram: " + ", ".join(map(str, orphans)))
+    return out, messages
+
+
+def points(ps):
+    return [sgf_point(p) for p in sorted(ps)]
+
+
+def labels_of(diagram, numbers=False):
+    labels = {sgf_point(p): c for p, c in diagram.get("letters", {}).items()}
+    if numbers:
+        labels.update({sgf_point(p): str(s["num"]) for p, s in diagram["stones"].items() if s["num"] is not None})
+    return labels
+
+
+def create_sgf(problem):
+    def prop(name, pts):
+        return name + "".join(f"[{p}]" for p in pts) if pts else ""
+
+    def labels(d):
+        return prop("LB", [f"{p}:{t}" for p, t in sorted(d["labels"].items())])
+
+    def comment(*parts):
+        return f"C[{sgf_text(BLANK_LINE.join(t for t in parts if t))}]"
+
+    out = [f"(;GM[1]FF[4]CA[UTF-8]SZ[19]AP[KIFU-extract]GN[Problem {problem['num']}]PL[{problem['turn']}]\n",
+           prop("AB", problem["black"]), prop("AW", problem["white"]), prop("TR", problem["marks"]), labels(problem),
+           "\n", comment(problem["caption"], problem["text"]), "\n"]
+    for a in problem["answers"]:
+        text = comment(a["caption"], a["notes"], a["text"])
+        marks = prop("TR", a["marks"])
+        out.append("(")
+        setup = prop("AB", a["black"]) + prop("AW", a["white"]) + prop("AE", a["removed"])
+        if setup or not a["moves"]:
+            out.append(f";{setup}{marks}{labels(a)}{text}")
+            text = None
+        for n, color, p in a["moves"]:
+            out.append(f"\n;{color}[{p}]{labels(a)}")
+            if text:
+                out.append(marks + text)
+                text = None
+            elif not p:
+                out.append(f"C[{'Black' if color == 'B' else 'White'} {n} is not shown in the diagram.]")
+        out.append(")\n")
+    out.append(")\n")
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+
+def check_tesseract():
+    """Raise RuntimeError with a helpful message if Tesseract is missing."""
+    try:
+        pytesseract.get_tesseract_version()
+    except pytesseract.TesseractNotFoundError:
+        raise RuntimeError("Tesseract OCR was not found. Install it or set TESSERACT_CMD (see README).")
+
+
+def page_pool():
+    # Each worker holds a full-resolution page in memory; keep the pool small.
+    return ProcessPoolExecutor(max_workers=max(1, min(6, (os.cpu_count() or 2) - 1)))
+
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: python pdf_to_sgf.py <pdf_file> [output_dir] [first_page-last_page]")
@@ -771,15 +933,13 @@ def main():
         if not m or not 1 <= first <= last <= page_count:
             sys.exit(f"Page range must be like 19 or 19-30, within 1-{page_count}")
     try:
-        pytesseract.get_tesseract_version()
-    except pytesseract.TesseractNotFoundError:
-        sys.exit("Tesseract OCR was not found. Install it or set TESSERACT_CMD (see README).")
-    pages = list(range(first - 1, last))
+        check_tesseract()
+    except RuntimeError as e:
+        sys.exit(str(e))
 
     diagrams, failed = [], []
-    # Each worker holds a full-resolution page in memory; keep the pool small.
-    with ProcessPoolExecutor(max_workers=max(1, min(6, (os.cpu_count() or 2) - 1))) as pool:
-        for page_num, results in pool.map(analyse_page, [(pdf_path, p) for p in pages]):
+    with page_pool() as pool:
+        for page_num, results in pool.map(analyse_page, [(pdf_path, p) for p in range(first - 1, last)]):
             if results is None:
                 failed.append(page_num + 1)
                 continue
@@ -787,63 +947,20 @@ def main():
             diagrams.extend(results)
     if failed:  # do not replace good files with incomplete ones
         sys.exit(f"Nothing written: page(s) {', '.join(map(str, failed))} could not be read")
-    write_sgfs(diagrams, out_dir)
 
-
-def write_sgfs(diagrams, out_dir):
-    diagrams = reading_order(diagrams)
-
-    problems, answers = {}, {}
-    last_num = None
-    for d in diagrams:
-        m = PROBLEM_RE.match(d["caption"])
-        if m:
-            num = int(m.group(1))
-            if num in problems:
-                print(f"  duplicate diagram for Problem {num} on page {d['page'] + 1}; keeping the first")
-                continue
-            d["turn"] = m.group(2)
-            d["caption"] = f"Problem {num}. {m.group(2).capitalize()} to play"
-            problems[num] = d
-            continue
-        m = ANSWER_RE.match(d["caption"])
-        if m:
-            num, title = int(m.group(1)), m.group(2).strip()
-        elif last_num is not None:  # bare "Failure 2": continues the previous answer's problem
-            num, title = last_num, d["caption"]
-        else:
-            continue
-        last_num = num
-        d["caption"] = f"Problem {num}: {title}"
-        answers.setdefault(num, []).append(d)
-
-    # The book occasionally mislabels an answer diagram (e.g. Problem 50's
-    # variations captioned "Problem 51"). An answer diagram contains nearly all
-    # of its problem's stones, so move a diagram that clearly fits its
-    # neighbour's position instead.
-    for num in sorted(answers):
-        for d in list(answers[num]):
-            fit = position_match(problems.get(num), d)
-            if fit is not None and fit >= 0.6:
-                continue
-            for other_num in (num - 1, num + 1):
-                if (position_match(problems.get(other_num), d) or 0) >= 0.85:
-                    print(f"  page {d['page'] + 1}: '{d['caption']}' matches the position of "
-                          f"Problem {other_num}, not {num}; moved there")
-                    answers[num].remove(d)
-                    answers.setdefault(other_num, []).append(d)
-                    break
-
+    problems, messages = assemble(diagrams)
     os.makedirs(out_dir, exist_ok=True)
-    for num in sorted(problems):
-        sgf = create_sgf(num, problems[num], answers.get(num, []))
-        path = os.path.join(out_dir, f"Problem_{num}.sgf")
+    for problem in problems:
+        path = os.path.join(out_dir, f"Problem_{problem['num']}.sgf")
         with open(path, "w", encoding="utf-8") as f:
-            f.write(sgf)
-        print(f"Saved {path} ({len(answers.get(num, []))} answer diagram(s))")
-    orphans = sorted(set(answers) - set(problems))
-    if orphans:
-        print("Answer diagrams without a problem diagram:", orphans)
+            f.write(create_sgf(problem))
+        print(f"Saved {path} ({len(problem['answers'])} answer diagram(s))")
+    for message in messages:
+        print(message)
+    for problem in problems:
+        for d in [problem] + problem["answers"]:
+            for issue in d["issues"]:
+                print(f"{d['caption']}: {issue}")
 
 
 if __name__ == "__main__":
