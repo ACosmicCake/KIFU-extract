@@ -3,7 +3,9 @@
 *.jpeg
 __pycache__/
 *.pyc
+tools/*.pkl
 run.log
 run.pid
 stone_crops/
 output_sgf/
+data/
