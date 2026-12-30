@@ -849,6 +849,15 @@ def assemble(diagrams):
                 "marks": points(p for p, s in a["stones"].items() if s["marked"]),
                 "labels": labels_of(a),
             })
+        # A few headings name the wrong side; the answer shows whose move it is.
+        for a in problem["answers"]:
+            same_start = not (a["black"] or a["white"] or a["removed"])
+            if a["title"].startswith("Correct Answer") and same_start and a["moves"] and a["moves"][0][0] == 1:
+                if a["moves"][0][1] != problem["turn"]:
+                    problem["turn"] = a["moves"][0][1]
+                    side = "Black" if problem["turn"] == "B" else "White"
+                    problem["issues"].append(f"The heading names the other side, but the book's answer starts with {side}")
+                break
         out.append(problem)
     orphans = sorted(set(answers) - set(problems))
     if orphans:

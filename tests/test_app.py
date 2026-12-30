@@ -60,6 +60,12 @@ class Sequences(unittest.TestCase):
         a = answer({(4, 4): stone("B", 1), (5, 5): stone("W", 2), (7, 7): stone("W", 4)}, notes="3: connects below 1")
         self.assertEqual(a["moves"][2], [3, "B", "ef"])
 
+    def test_answer_decides_whose_move_it_is(self):
+        problems, _ = reader.assemble([diagram("Problem 1. Black to play", START),
+                                       diagram("Problem 1: Correct Answer", {**START, **{(4, 4): stone("W", 1)}}, y=200)])
+        self.assertEqual(problems[0]["turn"], "W")
+        self.assertTrue(problems[0]["issues"])
+
     def test_missing_move_is_a_pass(self):
         a = answer({(4, 4): stone("B", 1), (6, 6): stone("B", 3)})
         self.assertEqual(a["moves"][1], [2, "W", ""])

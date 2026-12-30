@@ -11,12 +11,14 @@ const STYLE_LENGTH = 8;
 // playing from it. (Continuations start from later positions; some answers
 // first replay a stone the problem already shows.)
 function playable(problem, answer) {
-  if (answer.black.length || answer.white.length) return null;
   const start = position(problem.black, problem.white), gone = new Set(answer.removed);
+  // The book draws a stone differently here and there; that does not matter.
+  const slip = isCorrect(answer) && answer.moves[0]?.[0] === 1 && answer.black.length + answer.white.length + gone.size <= 3;
+  if (!slip && answer.black.length + answer.white.length) return null;
   let i = 0;
   while (i < answer.moves.length && gone.has(answer.moves[i][2]) && start.get(answer.moves[i][2]) === answer.moves[i][1]) gone.delete(answer.moves[i++][2]);
   const moves = answer.moves.slice(i);
-  return !gone.size && moves.length && moves[0][1] === problem.turn && moves.every(m => m[2]) ? moves : null;
+  return (slip || !gone.size) && moves.length && moves[0][1] === problem.turn && moves.every(m => m[2]) ? moves : null;
 }
 
 function answerLine(problem, answer, index) {
